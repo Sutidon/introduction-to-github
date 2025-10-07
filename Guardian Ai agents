@@ -1,0 +1,59 @@
+""" guardian_ai_system.py A self-contained prototype for Guardian AI - Thailand
+Features included:
+Zero-Day Detector (simple honeypot log scanner & signature matcher)
+LINE Notify integration for immediate alerts
+Daily report generation (PDF if reportlab available; otherwise HTML)
+Simple persistent event store (events.json)
+CLI interface: scan, watch (daemon), generate-report 
+How to use:
+Place any honeypot logs under ./honeypot_logs/ (text files). The scanner will parse them. 
+Configure LINE token in config.json or set env var LINE_NOTIFY_TOKEN. 
+Run quick scan: python guardian_ai_system.py --scan 
+Run as watcher (polls every N seconds): python guardian_ai_system.py --watch --interval 30 
+Generate daily report: python guardian_ai_system.py --report --output report_YYYYMMDD.pdf 
+Dependencies (optional but recommended):
+requests (for LINE Notify)
+reportlab (for PDF report generation)
+PyPDF2 (to extract text from source PDFs for use in report) 
+This file is a prototype and should be adapted for production, hardened for security, and integrated with real honeypots, SIEMs, and authenticated services.
+Author: S.A.I. Guardian prototype """
+import os import re import time import json import argparse import datetime import threading from pathlib import Path
+Optional deps
+try: import requests except Exception: requests = None
+try: from reportlab.lib.pagesizes import A4 from reportlab.pdfgen import canvas except Exception: reportlab = None
+try: import PyPDF2 except Exception: PyPDF2 = None
+CONFIG_PATH = Path('guardian_config.json') EVENTS_PATH = Path('events.json') HONEYPOT_DIR = Path('honeypot_logs')
+Default signature list - in real deployment use curated YARA rules or threat intel
+DEFAULT_SIGNATURES = [ r"ms17_010", # EternalBlue r"CVE-2021-34527", # PrintNightmare r"nmap scan", r"unauthorized login", r"reverse shell", r"/etc/shadow", ]
+class Config: def init(self, path=CONFIG_PATH): self.path = Path(path) self.data = { "line_token": None, "signatures": DEFAULT_SIGNATURES, "report_sources": ["Daily_Brief_230725.pdf", "GuardianAI_TH.pdf"], "honeypot_dir": str(HONEYPOT_DIR), } self.load()
+def load(self): if self.path.exists(): try: with open(self.path, 'r', encoding='utf-8') as f: d = json.load(f) self.data.update(d) except Exception: print("[Config] failed to parse config file; using defaults") def save(self): with open(self.path, 'w', encoding='utf-8') as f: json.dump(self.data, f, ensure_ascii=False, indent=2) def get(self, key, default=None): return self.data.get(key, default) 
+class EventStore: def init(self, path=EVENTS_PATH): self.path = Path(path) self.events = [] self._load()
+def _load(self): if self.path.exists(): try: with open(self.path, 'r', encoding='utf-8') as f: self.events = json.load(f) except Exception: self.events = [] def add(self, event): self.events.append(event) self._save() def _save(self): with open(self.path, 'w', encoding='utf-8') as f: json.dump(self.events, f, ensure_ascii=False, indent=2) def all(self): return self.events 
+class ZeroDayDetector: def init(self, signatures=None, honeypot_dir=HONEYPOT_DIR, store=None): self.signatures = [re.compile(s, re.IGNORECASE) if isinstance(s, str) else s for s in (signatures or DEFAULT_SIGNATURES)] self.honeypot_dir = Path(honeypot_dir) self.honeypot_dir.mkdir(exist_ok=True) self.store = store or EventStore()
+def scan_file(self, path: Path): matches = [] try: text = path.read_text(errors='ignore') except Exception as e: print(f"[ZeroDayDetector] failed to read {path}: {e}") return matches for sig in self.signatures: for m in sig.finditer(text): snippet = text[max(0, m.start()-40):m.end()+40] evt = { "time": datetime.datetime.utcnow().isoformat() + 'Z', "file": str(path), "signature": sig.pattern if hasattr(sig, 'pattern') else str(sig), "match_text": snippet, } matches.append(evt) return matches def scan(self): found = [] for p in self.honeypot_dir.glob('**/*'): if p.is_file(): m = self.scan_file(p) for evt in m: self.store.add(evt) found.append(evt) return found def watch(self, interval=30, callback=None): """Watch the honeypot dir and scan periodically. callback(event_list) will be called when events found.""" print(f"[ZeroDayDetector] watching {self.honeypot_dir} every {interval}s") try: while True: new = self.scan() if new and callback: callback(new) time.sleep(interval) except KeyboardInterrupt: print("[ZeroDayDetector] watcher stopped by user") 
+LINE Notify integration
+def line_notify_send(token: str, message: str, image_path: str = None): if not token: print("[LINE] No token provided; skip sending") return False if requests is None: print("[LINE] requests library missing. Install with: pip install requests") return False url = "https://notify-api.line.me/api/notify" headers = {"Authorization": f"Bearer {token}"} data = {"message": message} files = None if image_path and Path(image_path).exists(): files = {"imageFile": open(image_path, 'rb')} try: resp = requests.post(url, headers=headers, data=data, files=files) if files: files['imageFile'].close() if resp.status_code == 200: print("[LINE] Notification sent") return True else: print(f"[LINE] Failed to send ({resp.status_code}): {resp.text}") return False except Exception as e: print(f"[LINE] Exception sending: {e}") return False
+Reporting
+def extract_text_from_pdfs(paths): texts = [] if PyPDF2 is None: print("[Report] PyPDF2 not available; cannot extract PDF text") return texts for p in paths: pth = Path(p) if not pth.exists(): continue try: with open(pth, 'rb') as f: reader = PyPDF2.PdfReader(f) text = [] for page in reader.pages: try: t = page.extract_text() or '' except Exception: t = '' text.append(t) texts.append('\n'.join(text)) except Exception as e: print(f"[Report] failed to read {p}: {e}") return texts
+def generate_pdf_report(output_path, events, extracted_texts=None): if reportlab is None: print("[Report] reportlab not available; will generate HTML report instead") return generate_html_report(output_path.replace('.pdf', '.html'), events, extracted_texts)
+c = canvas.Canvas(output_path, pagesize=A4) width, height = A4 title = "Guardian AI - Daily Brief" c.setFont("Helvetica-Bold", 18) c.drawString(40, height - 60, title) c.setFont("Helvetica", 10) c.drawString(40, height - 80, f"Generated: {datetime.datetime.utcnow().isoformat()}Z") y = height - 110 # Brief extracted text snippets if extracted_texts: c.setFont("Helvetica-Bold", 12) c.drawString(40, y, "Sources summary:") y -= 20 c.setFont("Helvetica", 9) for t in extracted_texts[:3]: for line in (t.strip().split('\n')[:4]): c.drawString(50, y, line[:100]) y -= 12 if y < 80: c.showPage(); y = height - 40 # Events c.setFont("Helvetica-Bold", 12) c.drawString(40, y, "Detected Events:") y -= 20 c.setFont("Helvetica", 9) for e in events[-50:]: s = f"[{e.get('time')}] {Path(e.get('file')).name} - {e.get('signature')}" c.drawString(50, y, s[:120]) y -= 12 if y < 80: c.showPage(); y = height - 40 c.save() print(f"[Report] PDF report written to {output_path}") return output_path 
+def generate_html_report(output_path, events, extracted_texts=None): html = ['
+Guardian AI - Daily Brief'] html.append(f"
+Guardian AI - Daily Brief
+") html.append(f"
+Generated: {datetime.datetime.utcnow().isoformat()}Z
+") if extracted_texts: html.append('
+Source summaries
+') for t in extracted_texts[:3]: html.append('') html.append(t[:2000]) html.append('') html.append('
+Detected Events
+') html.append('') for e in events[-200:]: html.append(f"{e.get('time')} - {Path(e.get('file')).name} - {e.get('signature')}{e.get('match_text')[:300]}") html.append('') html.append('') with open(output_path, 'w', encoding='utf-8') as f: f.write('\n'.join(html)) print(f"[Report] HTML report written to {output_path}") return output_path 
+Glue: CLI and orchestration
+def load_config(): cfg = Config() return cfg
+def on_new_events(events): cfg = load_config() token = cfg.get('line_token') for e in events: msg = f"[Guardian AI] Detected possible Zero-Day signature: {e.get('signature')}\nHost/file: {e.get('file')}\nTime: {e.get('time')}" print(msg) # send via LINE if token if token: line_notify_send(token, msg)
+def quick_scan_and_alert(cfg=None): cfg = cfg or load_config() store = EventStore() detector = ZeroDayDetector(signatures=cfg.get('signatures'), honeypot_dir=cfg.get('honeypot_dir'), store=store) found = detector.scan() if found: print(f"[Main] Found {len(found)} events") token = cfg.get('line_token') if token: # send summary s = f"Guardian AI Alert: {len(found)} event(s) detected. Latest: {found[-1].get('signature')} in {Path(found[-1].get('file')).name}" line_notify_send(token, s) else: print("[Main] No suspicious events detected") return store
+def run_watcher(cfg=None, interval=30): cfg = cfg or load_config() store = EventStore() detector = ZeroDayDetector(signatures=cfg.get('signatures'), honeypot_dir=cfg.get('honeypot_dir'), store=store) try: detector.watch(interval=interval, callback=on_new_events) except KeyboardInterrupt: print("[Main] watcher stopped")
+def generate_daily_report(cfg=None, output=None): cfg = cfg or load_config() store = EventStore() events = store.all() srcs = cfg.get('report_sources') or [] extracted = extract_text_from_pdfs(srcs) if not output: output = f"report_{datetime.datetime.utcnow().strftime('%Y%m%d')}.pdf" out = generate_pdf_report(output, events, extracted_texts=extracted) return out
+def ensure_example_files(): # create honeypot sample HONEYPOT_DIR.mkdir(exist_ok=True) sample = HONEYPOT_DIR / 'sample_connection.log' if not sample.exists(): sample.write_text('Oct 10 12:00 Connection from 10.10.10.10 - nmap scan detected\nUnauthorized login attempt user=admin\n') # create config if missing cfg = Config() if not cfg.get('line_token'): # keep as None unless user sets cfg.save()
+def main(): parser = argparse.ArgumentParser(description='Guardian AI System - prototype') parser.add_argument('--scan', action='store_true', help='Run a quick scan of honeypot logs') parser.add_argument('--watch', action='store_true', help='Run watcher that polls periodically') parser.add_argument('--interval', type=int, default=30, help='Watcher interval in seconds') parser.add_argument('--report', action='store_true', help='Generate daily report') parser.add_argument('--output', type=str, help='Output path for report') parser.add_argument('--setup-line', action='store_true', help='Interactive setup for LINE token (writes config)')
+args = parser.parse_args() ensure_example_files() cfg = load_config() if args.setup_line: token = input('Paste LINE Notify token (or leave blank): ').strip() if token: cfg.data['line_token'] = token cfg.save() print('[Setup] Token saved to guardian_config.json') else: print('[Setup] No token provided; config unchanged') return if args.scan: quick_scan_and_alert(cfg) return if args.watch: run_watcher(cfg, interval=args.interval) return if args.report: out = generate_daily_report(cfg, output=args.output) print(f"[Main] Report created: {out}") return parser.print_help() 
+if name == 'main': main()
